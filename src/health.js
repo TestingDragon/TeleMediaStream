@@ -21,6 +21,7 @@ export function emptyDay(day) {
     slowdowns: 0, slowdownSeconds: 0, longestSlowdown: 0, slowdownsGivenUp: 0, lastSlowdownAt: 0, lastSlowdownDc: null,
     drops: 0, lastDropAt: 0,
     silentConnections: 0, stalls: 0, lastStallAt: 0,
+    outboundPeak: 0, reportsHeld: 0, reportsFailed: 0,
     requests: 0, activeMs: 0,
     telegramWaitMs: 0, playerWaitMs: 0, bytes: 0,
   }
@@ -89,6 +90,31 @@ export class Health {
   request() {
     this._roll()
     this.d.requests++
+    this.dirty = true
+  }
+
+  // outside requests (fetches, Telegram connections) made between two requests reaching the
+  // object: the most today, against Cloudflare's limit (50 on the Free plan)
+  outbound(used, limit) {
+    this._roll()
+    this.d.outboundLimit = limit
+    if (used > this.d.outboundPeak) {
+      this.d.outboundPeak = used
+      this.dirty = true
+    }
+  }
+
+  // a usage report to the app waited, to keep room for Telegram connections
+  reportHeld() {
+    this._roll()
+    this.d.reportsHeld++
+    this.dirty = true
+  }
+
+  // a usage report the app didn't take (unreachable, or an error): its counts go with the next one
+  reportFailed() {
+    this._roll()
+    this.d.reportsFailed++
     this.dirty = true
   }
 
@@ -177,6 +203,17 @@ export function healthLines(h) {
   if (h.drops) {
     lines.push(`Cloudflare dropped the link to this Worker's Durable Object ${times(h.drops)} today (last at ${hhmm(h.lastDropAt)}); the stream carried on from the same byte.`)
   }
+  const limit = h.outboundLimit || 50
+  if (h.outboundPeak >= limit / 2) {
+    lines.push(`Between two requests reaching it, the Durable Object made up to ${h.outboundPeak} of the ${limit} outside requests ` +
+      `(app calls, Telegram connections) Cloudflare allows${limit === 50 ? ' on the Free plan' : ''}.`)
+  }
+  if (h.reportsFailed) {
+    lines.push(`Usage reports to the app failed ${times(h.reportsFailed)} today (the app was unreachable or answered with an error); their counts went with a later report.`)
+  }
+  if (h.reportsHeld) {
+    lines.push(`Usage reports to the app waited ${times(h.reportsHeld)} today, to keep room for Telegram connections; they went out later with the counts.`)
+  }
   if (h.bytes >= 50 * 1048576 && h.telegramWaitPct !== null) {
     lines.push(h.telegramWaitPct >= 50
       ? `While streaming today, the Worker spent ${h.telegramWaitPct}% of the time waiting for Telegram: Telegram was slower than the player.`
@@ -201,5 +238,9 @@ export function explainError(text) {
   if (/CHANNEL_PRIVATE|CHANNEL_INVALID|CHAT_ADMIN_REQUIRED/.test(text)) return 'The bot cannot read that channel: it must be an admin there.'
   if (/ACCESS_TOKEN|BOT_|AUTH_KEY_UNREGISTERED|USER_DEACTIVATED/.test(text)) return 'Telegram refused the bot (its token was changed or revoked): check the bot in the app, then Sync settings.'
   if (/no connection to Telegram/i.test(text)) return 'The Worker could not reach Telegram.'
+  if (/Too many subrequests/i.test(text)) {
+    return "The Durable Object used up Cloudflare's allowance of outside requests (50 on the Free plan) before the next request reached it, " +
+      'so it could not open a Telegram connection or reach the app. 2.4.0 keeps room for Telegram connections; older versions spent it on usage reports.'
+  }
   return null
 }

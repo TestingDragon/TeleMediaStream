@@ -91,8 +91,9 @@ All in Cloudflare → your Worker → Settings → Variables and Secrets. Nothin
 | `APP_URL` | yes | The app's address (https, no path). The only app this Worker serves. |
 | `SHARED_SECRET` | yes | **A:** the same value as the Cloudflare secret in the app's settings. **B:** the secret the owner gave you. |
 | `USER_SECRET_<NAME>` | no | **A** only: one per user you host on your Worker (see [Your users](#your-users)). |
-| `SEGMENT_MB` | no | MB per Durable Object request. Default 512. Set `1` if the self-test fails. |
+| `SEGMENT_MB` | no | MB per Durable Object request. Default: about 1/24 of the file, between 64 and 512. Set `1` if the self-test fails. |
 | `LOCATION_HINT` | no | Where the Durable Object is first created: `apac` (default), `weur`, `eeur`, `enam`, `wnam`, `sam`, `oc`, `afr`, `me`. Set it before the first play; it doesn't move an existing object. |
+| `SUBREQUEST_LIMIT` | no | Only on **Workers Paid**: `10000`, Cloudflare's limit there (default 50, the Free plan's; see [Limits](#limits-on-the-free-plan)). |
 | `TG_SILENT_MS`, `TG_PART_TIMEOUT_MS`, `STALL_LIMIT_MS` | no | Rarely needed. How long a Telegram connection with requests waiting may stay silent before it is replaced (10000), how long one 1 MB part may take before it is asked for again (15000), and how long a stream may wait for Telegram before it is ended so the player asks again (25000). |
 
 ## Dashboard
@@ -129,7 +130,7 @@ For scripts and quick checks; no sign-in.
 |---|---|
 | `/` | version and the app host it serves (a browser goes to the dashboard instead) |
 | `/selftest` | proves the Durable Object CPU budget (decrypts 128 MB in one request) |
-| `/status` | the bot's login, live streams (data centre, MB sent, idle seconds, speed, % of time waiting for Telegram), connections, the last error and what it means, and today's `health` (counts) and `summary` (the same in sentences) |
+| `/status` | the bot's login, live streams (data centre, MB sent, idle seconds, speed, % of time waiting for Telegram), connections, `subrequests` (the most outside requests used between two requests, and the limit), `parts` (file parts kept in memory, downloads waiting and running), the last error and what it means, and today's `health` (counts) and `summary` (the same in sentences) |
 | `/status/<name>` | the same for one user you host on your Worker |
 
 They contain no secrets, file names or viewer IPs, but they are public: use plain labels for `<NAME>`.
@@ -142,6 +143,17 @@ They contain no secrets, file names or viewer IPs, but they are public: use plai
 - **Daily allowance per Cloudflare account** (resets 00:00 UTC): 100,000 requests, and 13,000 GB-s
   of Durable Object time, roughly **29 hours of streaming in total**. Users you host on your Worker
   share yours; users with their own Worker use their own.
+- **50 outside requests between two requests to a Durable Object.** Cloudflare counts every
+  `fetch()` and every TCP connection a Worker makes, per invocation: 50 on the Free plan (calls to
+  its own Durable Objects have a separate 1,000). A Durable Object's count starts again only when a
+  request reaches it, and what it does in between draws from the same 50: usage reports to the app,
+  a settings refresh, a new Telegram connection for a stream that is playing. So a film is served in
+  segments of about 1/24 of the file (a 3 GB film: ~127 MB, about 6 minutes of playing), each one a
+  new request; reports go out every 15 s only while bytes move (once a minute otherwise), and stop
+  while 20 or fewer are left, keeping those for Telegram connections. The dashboard's **Today** says
+  when reports had to wait. 2.3.0 and older sent a report every 15 s for as long as one 512 MB
+  segment lasted (~25 minutes of a film): ~12 minutes in, every outside request failed, and a stream
+  that then needed a Telegram connection stopped.
 - One Telegram bot per object (the first token the app sends).
 - The allowance figures on the dashboard and in `/status` are estimates this Worker keeps itself.
   When Cloudflare stops a Worker for a limit, the Worker's code doesn't run, so it can't record that:
@@ -169,7 +181,9 @@ They contain no secrets, file names or viewer IPs, but they are public: use plai
 | **Today** says a Telegram connection went silent, or Telegram stayed silent for a whole stream | the first is handled without the player noticing; the second ended a stream so the player asks again (a short buffering). Often: note the times and check whether the TV and the Durable Object are far apart (`LOCATION_HINT`) or Telegram had an outage |
 | Buffering, and "waiting for Telegram" is above 50% | Telegram sends this file slower than the player plays it (often a far data centre, or slow-downs: see **Today**). The Worker can't make Telegram faster; a lower-bitrate copy of the file can help |
 | **Today** says Cloudflare dropped the link to the Durable Object | a short Cloudflare hiccup between two segments: the stream carried on from the same byte. A drop in the middle of a segment ends the stream instead and the player asks again (Workers Logs: `[front] stream ended at an unknown byte`); if that happens often, note the times and check Cloudflare's status page |
-| **Today** says Telegram slowed the bot down | Telegram rations each bot. Waits up to 15 s are sat out; a longer one stops that stream and the player asks again. Several viewers on one bot make it more likely |
+| **Today** says Telegram slowed the bot down | Telegram rations each bot. Waits up to 15 s are sat out, and every download from that data centre waits with it (since 2.4.0, instead of each one asking and being told to wait again); a longer one stops that stream and the player asks again. Several viewers on one bot make it more likely; since 2.4.0 a TV's repeated reads of the same parts are downloaded once |
+| Workers Logs: `Too many subrequests by single Worker invocation` (`[core] usage report failed`, or `[core] stream error`), usually 12+ minutes into a play; the stream stops | you're on 2.3.0 or older: a Durable Object ran out of Cloudflare's 50 outside requests (see [Limits](#limits-on-the-free-plan)). **Sync fork** to 2.4.0 or later |
+| Workers Logs: `[core] usage report waits: … outside requests left` | normal since 2.4.0: a report to the app waits for the next request to keep room for Telegram connections, then goes out with the counts. Many of them: the app is unreachable (**Today** also says reports failed) |
 | Workers Logs: "Worker exceeded CPU time limit" on a `/dl` request, after minutes of playing | you're on 2.2.0, which copied the stream in JavaScript to count bytes; long plays ran out of the Free plan's CPU. **Sync fork** to 2.2.1 or later, which lets the runtime copy it |
 | Everyone's stream drops at once | a redeploy, or too many viewers for one object's memory |
 | Error 1027, or failures late in the day | the daily Free allowance is used up; it resets at 00:00 UTC |
@@ -191,7 +205,13 @@ Decrypting Telegram's MTProto (AES-256-IGE) costs about 6–7 ms of CPU per MB, 
 gets only 10 ms per request. So the front Worker only checks the signed link and passes bytes, while
 SQLite-backed Durable Objects (allowed on Free, 30 s of CPU per request) log in to Telegram as the bot
 over TCP, download 1 MB parts in parallel, decrypt them in WebAssembly and stream them in order.
-Long ranges are served as 512 MB segments joined into one response. The front Worker copies each
+Long ranges are served as segments (about 1/24 of the file, 64–512 MB) joined into one response, so
+a new request reaches the Durable Object every few minutes of a film and renews its CPU time and its
+50 outside requests (see [Limits](#limits-on-the-free-plan)). The object fetches 1 MB parts at most 4
+at a time per Telegram data centre for all streams together, keeps recent ones (24 MB) so the TV's
+repeated reads of the first and last megabytes and its seeks cost no new download, starts the next
+segment's first parts before the current one ends, and drops queued parts nobody wants any more.
+When Telegram answers FLOOD_WAIT, every request to that data centre waits it out together. The front Worker copies each
 segment with the runtime's own `pipeTo`, so no JavaScript runs per chunk and a whole film costs it
 almost no CPU (2.2.0 counted bytes in JavaScript to resume after dropped links, and long plays ran out
 of the Free plan's CPU). If Cloudflare drops the link to the Durable Object ("Network connection lost")
@@ -204,8 +224,9 @@ for 15 s is asked again, and a stream that has waited 25 s for Telegram is ended
 
 ## Tests
 
-`npm ci`, then `npm test` (unit, the stream relay and health counters, and the Telegram client
-against a fake multi-data-centre Telegram, including connections that go silent and lost answers) and
+`npm ci`, then `npm test` (unit, the stream relay and health counters, the shared part store and
+the outside-request tally, and the Telegram client against a fake multi-data-centre Telegram,
+including connections that go silent, lost answers and FLOOD_WAITs) and
 `npm run test:e2e` (the real Worker and Durable Objects in workerd with a fake app). Both check links
 and signatures with the app's own Python code, so they need Python 3 and the app's source: set
 `APP_SRC` to that folder. `node test/crosscheck.mjs` also compares the encryption with pyrofork

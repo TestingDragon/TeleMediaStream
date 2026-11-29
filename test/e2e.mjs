@@ -65,6 +65,7 @@ USER_SECRET_ALICE = "${SECRET_ALICE}"
 USER_SECRET_DUP = "${SECRET}"
 TG_SILENT_MS = "1500"
 STALL_LIMIT_MS = "4000"
+SUBREQUEST_LIMIT = "5"
 
 [[durable_objects.bindings]]
 name = "CORE"
@@ -78,9 +79,16 @@ new_sqlite_classes = ["TeleCore"]
 const link = (payload, name = 'video.mkv') => py('link', SECRET, W, TOKEN, py('encode', JSON.stringify(payload)), name)
 const fileLink = (msg) => link({ chat_id: world.channelId, msg_id: msg })
 const bytesOf = async (res) => new Uint8Array(await res.arrayBuffer())
+// "Sync settings now" also makes the object forget downloaded parts, so the next reads go to
+// (the fake) Telegram again: used before each test that makes Telegram misbehave
+const freshParts = async () => {
+  const [ts, sig] = py('sync', SECRET).split(' ')
+  const r = await fetch(W + '/api/sync', { method: 'POST', body: '{}', headers: { 'x-cf-time': ts, 'x-cf-sig': sig, 'content-type': 'application/json' } })
+  assert(r.status === 200, 'sync ' + r.status)
+}
 
 try {
-  startApp()
+  let appProc = startApp()
   await waitFor(APP + '/_reports', 15000)
   const wr = spawn('npx', ['wrangler', 'dev', '--config', dir + 'wrangler.toml', '--port', String(WORKER_PORT), '--ip', '127.0.0.1',
     '--local', '--persist-to', dir + 'state', '--log-level', 'info', '--inspector-port', '0'],
@@ -205,10 +213,12 @@ try {
   // 7b. Telegram slows the bot down mid-stream: a 1 s wait is sat out in the object; a 20 s one
   // ends that stream, and the player's next request is exact again. /status says it in words.
   {
+    await freshParts()
     const t = Date.now()
     world.flood = { count: 1, seconds: 1 }
     const r1 = await fetch(fileLink(12), { headers: { Range: 'bytes=0-3999999' } })
     assert(r1.status === 206 && B.equal(await bytesOf(r1), all12.subarray(0, 4000000)), 'exact after a short slow-down')
+    await freshParts()
     world.flood = { count: 1, seconds: 20 }
     const r2 = await fetch(fileLink(12), { headers: { Range: 'bytes=2500000-7999999' } })
     const got = await bytesOf(r2).then((b) => b.length, () => -1)
@@ -218,7 +228,7 @@ try {
     assert(r3.status === 206 && B.equal(await bytesOf(r3), all12.subarray(2500000, 8000000)), 'the player asks again: exact')
     const st = await (await fetch(W + '/status')).json()
     const h = st.health || {}
-    assert(st.version === '2.3.0' && h.slowdowns === 2 && h.slowdownsGivenUp === 1 && h.longestSlowdown === 20, 'health ' + JSON.stringify(h))
+    assert(st.version === '2.4.0' && h.slowdowns === 2 && h.slowdownsGivenUp === 1 && h.longestSlowdown === 20, 'health ' + JSON.stringify(h))
     assert(h.requests > 0 && h.activeMs > 0 && typeof h.gbSecondsPct === 'number', 'usage counted ' + JSON.stringify(h))
     assert(Array.isArray(st.summary) && /slowed the bot down twice today \(longest 20 s/.test(st.summary[0]) && /^Today so far: the Durable Object was busy for /.test(st.summary.at(-1)), 'summary ' + JSON.stringify(st.summary))
     assert(/wait 20 s/.test(st.lastErrorExplained || ''), 'last error in words: ' + st.lastErrorExplained)
@@ -230,6 +240,7 @@ try {
   // at all: /status says the stream is waiting for Telegram, and after STALL_LIMIT_MS the stream
   // is ended on purpose (the player's connection breaks, so it asks again); the next request is exact.
   {
+    await freshParts()
     const t = Date.now()
     world.silent = { count: 1 }
     const r1 = await fetch(fileLink(12), { headers: { Range: 'bytes=1000000-6999999' } })
@@ -237,6 +248,7 @@ try {
     const tookSilent = Date.now() - t
     assert(world.silent.count === 0 && tookSilent >= 1500, 'a connection went silent and was replaced, in ' + tookSilent + ' ms')
 
+    await freshParts()
     world.mute = true
     const t2 = Date.now()
     const r2 = await fetch(fileLink(12), { headers: { Range: 'bytes=3000000-' } })
@@ -259,6 +271,32 @@ try {
     assert(st.summary.some((l) => /went silent/.test(l)) && st.summary.some((l) => /stayed silent for a whole stream once today/.test(l)), 'in words: ' + JSON.stringify(st.summary))
     assert(/stopped answering for that stream/.test(st.lastErrorExplained || ''), 'last error in words: ' + st.lastErrorExplained)
     ok(`silent Telegram: a dead connection is replaced without a gap the player notices (${tookSilent} ms); with no answers at all the stream ends after ${tookStall} ms so the player can ask again, and the next request is exact`)
+  }
+
+  // 7e. A TV opening a film: Samsung's player, the TV app and its subtitle reader read the first and
+  // last megabytes over and over, several at once. Each part is downloaded once (2.3.0 asked
+  // Telegram for every request, and earned FLOOD_WAITs); a seek back to them costs nothing.
+  {
+    await freshParts()
+    const calls = world.getFileCalls
+    const size = f12.size
+    const probes = ['0-0', '0-65535', '0-65535', '0-262143', '0-1048575', `${size - 65536}-${size - 1}`, `${size - 1000}-`, `${size - 65536}-${size - 1}`]
+    const rs = await Promise.all(probes.map((range) => fetch(fileLink(12), { headers: { Range: 'bytes=' + range } })))
+    const bodies = await Promise.all(rs.map(bytesOf))
+    probes.forEach((range, i) => {
+      const [a, b] = range.split('-')
+      const want = all12.subarray(Number(a), b ? Number(b) + 1 : size)
+      assert(rs[i].status === 206 && B.equal(bodies[i], want), 'probe ' + range + ' exact')
+    })
+    const burst = world.getFileCalls - calls
+    // parts 0, 8 and 9 (the last one holds 99 bytes)
+    assert(burst <= 3, `${probes.length} probes cost ${burst} downloads`)
+    const again = world.getFileCalls
+    const r = await fetch(fileLink(12), { headers: { Range: 'bytes=0-65535' } })
+    assert(B.equal(await bytesOf(r), all12.subarray(0, 65536)) && world.getFileCalls === again, 'a seek back to a part just read costs no download')
+    const st = await (await fetch(W + '/status')).json()
+    assert(st.parts && st.parts.kept >= 3, 'parts kept: ' + JSON.stringify(st.parts))
+    ok(`a TV opening a film: ${probes.length} reads of the first and last MB at once cost Telegram ${burst} downloads; reading them again costs none`)
   }
 
   // 8. usage and live streams reported to the app's dashboard
@@ -353,9 +391,38 @@ try {
     ok('dashboard: /admin page with a CSP nonce; signed calls scoped by secret; what is playing, bytes per hour, sync, self-test')
   }
 
+  // 10b. Cloudflare lets a Durable Object make 50 outside requests (app calls, Telegram
+  // connections) between two requests reaching it; SUBREQUEST_LIMIT is 5 in this test. With the app
+  // unreachable, 2.3.0 tried its usage report again every time and used them all up, so a stream
+  // that then needed a Telegram connection stopped. Now the tries stop while 2 are left; the
+  // counts wait and go out once a request has reached the object and the app answers again.
+  {
+    const h0 = (await (await fetch(W + '/status')).json()).health || {}
+    const failedBefore = h0.reportsFailed || 0, heldBefore = h0.reportsHeld || 0
+    appProc.kill()
+    await sleep(500)
+    const r = await fetch(fileLink(11), { headers: { Range: 'bytes=0-1999999' } })
+    assert(r.status === 206 && B.equal(await bytesOf(r), all11.subarray(0, 2000000)), 'stream while the app is down')
+    await sleep(5000) // five report times with no request reaching the object
+    const st = await (await fetch(W + '/status')).json() // a request: the count starts again
+    const h = st.health || {}
+    const tries = h.reportsFailed - failedBefore
+    // at most 3 of 5 in the stream request's window (2 kept); one more may fall just before it
+    assert(tries >= 1 && tries <= 4, `report tries while the app was down: ${tries}`)
+    assert(h.reportsHeld - heldBefore >= 2 && st.summary.some((l) => /Usage reports to the app waited/.test(l)), 'then the reports waited: ' + JSON.stringify([h.reportsHeld, st.summary]))
+    assert(st.subrequests && st.subrequests.limit === 5 && st.subrequests.mostUsed >= 3, 'tally: ' + JSON.stringify(st.subrequests))
+    appProc = startApp()
+    await waitFor(APP + '/_reports', 15000)
+    await sleep(1500)
+    const { reports } = await (await fetch(APP + '/_reports')).json()
+    const bytes = reports.reduce((n, x) => n + ((x.usage || {})[TOKEN] || 0), 0)
+    assert(bytes >= 2000000, 'the counts went out once the app was back: ' + bytes)
+    ok(`app unreachable: usage reports tried ${tries} times, then waited with 2 of ${st.subrequests.limit} outside requests left (kept for Telegram connections); the counts went out once it was back`)
+  }
+
   // 11. app down: streaming continues with the last known settings
   {
-    children[0].kill()
+    appProc.kill()
     await sleep(500)
     const [ts, sig] = py('sync', SECRET).split(' ')
     await fetch(W + '/api/sync', { method: 'POST', body: '{}', headers: { 'x-cf-time': ts, 'x-cf-sig': sig } })

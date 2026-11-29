@@ -12,11 +12,15 @@ import { signRequest } from './links.js'
 import { parseRange } from './http.js'
 import { MAIN, secretFor, secretKey, memberName } from './tenants.js'
 import {
-  DC_ADDRS, RSA_KEYS, DH_PRIME_OVERRIDE, SEGMENT_BYTES, PREFETCH, CONFIG_TTL_MS, REPORT_EVERY_MS, VERSION,
+  DC_ADDRS, RSA_KEYS, DH_PRIME_OVERRIDE, SEGMENT_BYTES, SEGMENT_MIN, SEGMENT_MAX, SEGMENTS_PER_FILE, PREFETCH,
+  PARTS_PER_DC, PART_CACHE_BYTES, SUBREQUEST_LIMIT, SUBREQUEST_RESERVE, CONFIG_TTL_MS, REPORT_EVERY_MS,
+  REPORT_IDLE_MS, VERSION,
 } from './config.js'
 import { appUrl, APP_URL_HELP } from './settings.js'
 import { addBytes, mergeHours, summarize } from './stats.js'
 import { Health, healthLines, explainError, waitPct } from './health.js'
+import { Parts } from './parts.js'
+import { Outbound } from './outbound.js'
 
 const FILE_TTL_MS = 6 * 3600 * 1000
 const STREAM_IDLE_MS = 30000
@@ -29,6 +33,9 @@ const TG_SILENT_MS = 10000
 const STALL_LIMIT_MS = 25000
 // Log once when the player hasn't taken data for this long (paused, or its player is stuck)
 const PLAYER_QUIET_LOG_MS = 60000
+// After its segment ends, a stream still wants the next segment's first parts (already on their
+// way) for this long: the front Worker asks for that segment at once.
+const CARRY_MS = 30000
 
 const settingMs = (v, fallback) => (Number(v) > 0 ? Number(v) : fallback)
 
@@ -72,8 +79,18 @@ export class TeleCore {
     this.healthLoaded = null
     this.healthTimer = null
     this.stallLimitMs = settingMs(env.STALL_LIMIT_MS, STALL_LIMIT_MS)
+    // outside requests left before the next request reaches this object (outbound.js)
+    this.outbound = new Outbound(settingMs(env.SUBREQUEST_LIMIT, SUBREQUEST_LIMIT), SUBREQUEST_RESERVE)
+    this.parts = new Parts({ perDc: PARTS_PER_DC, maxBytes: PART_CACHE_BYTES }) // parts.js
+    this.reportedAt = 0 // last usage report the app accepted
+    this.reportedStreams = '' // the live streams it was told about then
+    this.heldLogged = false
     this.tg = new TelegramClient({
-      connect,
+      // every Telegram connection is one of Cloudflare's outside requests
+      connect: (address, options) => {
+        this.spend()
+        return connect(address, options)
+      },
       storage: ctx.storage,
       dcAddrs: DC_ADDRS,
       rsaKeys: RSA_KEYS,
@@ -123,9 +140,16 @@ export class TeleCore {
     return { health: h, summary: healthLines(h) }
   }
 
+  // One of Cloudflare's outside requests (a fetch, a Telegram connection) is about to be used
+  spend() {
+    this.outbound.spend()
+    this.health.outbound(this.outbound.used, this.outbound.limit)
+  }
+
   // ---------- settings from the app ----------
   async appConfig(force = false) {
-    if (!force && this.cfg && Date.now() - this.cfg.at < CONFIG_TTL_MS) return this.cfg
+    // a refresh can wait while outside requests are scarce: the settings rarely change
+    if (!force && this.cfg && (Date.now() - this.cfg.at < CONFIG_TTL_MS || !this.outbound.canSpare())) return this.cfg
     if (this.cfgLoading) return this.cfgLoading
     this.cfgLoading = (async () => {
       try {
@@ -167,6 +191,7 @@ export class TeleCore {
     const app = appUrl(this.env)
     if (!app) throw new HttpError(500, APP_URL_HELP)
     const path = '/api/cf/config'
+    this.spend()
     const res = await fetch(app + path, {
       headers: { ...(await signRequest(secret, 'GET', path, '')), 'user-agent': 'telemediastream/' + VERSION },
     })
@@ -200,8 +225,12 @@ export class TeleCore {
     return info
   }
 
-  part(chat, msg, info, offset) {
-    return this.tg.part(info, offset, () => this.refreshInfo(chat, msg))
+  // One 1 MB part, shared by every stream of this object (parts.js): kept for a while, downloaded
+  // once, at most PARTS_PER_DC at a time per data centre, dropped while queued if `want()` says no
+  // stream needs it any more.
+  part(chat, msg, info, offset, want) {
+    return this.parts.get(`${chat}:${msg}:${offset}`, info.dc,
+      () => this.tg.part(info, offset, () => this.refreshInfo(chat, msg)), want)
   }
 
   // Several in-flight parts can hit an expired file reference at once: re-read the message once
@@ -217,6 +246,9 @@ export class TeleCore {
 
   // ---------- HTTP entry (called by the front Worker only) ----------
   async fetch(request) {
+    // Cloudflare's count of outside requests starts again with each request reaching the object
+    this.outbound.arrived()
+    this.heldLogged = false
     const url = new URL(request.url)
     // Each object belongs to one tenant: its id is derived from the same name (see tenants.js)
     if (!this.tenant) this.tenant = request.headers.get('x-tenant') || MAIN
@@ -235,8 +267,10 @@ export class TeleCore {
           return json({ size: info.size, mime: info.mime, name: info.name, dc: info.dc })
         }
         case '/sync':
+          // fresh settings, and a fresh start: file details and downloaded parts are fetched again
           this.cfg = null
           this.files.clear()
+          this.parts = new Parts({ perDc: PARTS_PER_DC, maxBytes: PART_CACHE_BYTES })
           await this.appConfig(true)
           return json({ ok: true })
         case '/status': return json(await this.status())
@@ -275,6 +309,10 @@ export class TeleCore {
         ...streamFigures(s, now),
       })),
       connections: this.tg.connectionCounts(),
+      // outside requests (app calls, Telegram connections) between two requests reaching this
+      // object, against Cloudflare's limit: the most so far (this request starts the count again)
+      subrequests: { mostUsed: this.outbound.peak, limit: this.outbound.limit },
+      parts: this.parts.stats(),
       lastError: this.lastError || null,
       lastErrorExplained: explainError(this.lastError),
       ...this.healthReport(),
@@ -295,14 +333,19 @@ export class TeleCore {
     this.lastSelftest = Date.now()
     return {
       ok: true, decryptedMB: 128, check: x,
-      note: 'Durable Object finished ~0.8 s of CPU work in one request; streaming needs ~7 ms per MB',
-      segmentMB: this.segmentBytes() / 1048576,
+      note: 'Durable Object finished ~0.8 s of CPU work in one request; streaming needs ~20-35 ms per MB',
+      segmentMB: Number(this.env.SEGMENT_MB) > 0 ? Number(this.env.SEGMENT_MB)
+        : `about 1/${SEGMENTS_PER_FILE} of the file, ${SEGMENT_MIN / 1048576}-${SEGMENT_MAX / 1048576}`,
     }
   }
 
-  segmentBytes() {
+  // Bytes per segment (one request to this object) for a file of `size` bytes: see config.js
+  segmentBytes(size) {
     const mb = Number(this.env.SEGMENT_MB)
-    return mb > 0 ? Math.floor(mb * 1048576) : SEGMENT_BYTES
+    if (mb > 0) return Math.floor(mb * 1048576)
+    if (SEGMENT_BYTES) return SEGMENT_BYTES
+    const want = Math.ceil(size / SEGMENTS_PER_FILE / PART) * PART
+    return Math.min(SEGMENT_MAX, Math.max(SEGMENT_MIN, want))
   }
 
   async segment(q) {
@@ -320,12 +363,12 @@ export class TeleCore {
       if (!r) return new Response('range not satisfiable', { status: 416, headers: { 'x-size': String(size) } })
       ;({ start, end } = r)
     }
-    const segEnd = Math.min(end, start + this.segmentBytes() - 1)
+    const segEnd = Math.min(end, start + this.segmentBytes(size) - 1)
 
     const stream = this.trackStream(q, info, chat, msg)
     const { readable, writable } = new IdentityTransformStream()
     const writer = writable.getWriter()
-    const done = this.pump(chat, msg, info, start, segEnd, writer, stream, q.get('token') || '')
+    const done = this.pump(chat, msg, info, start, segEnd, end, writer, stream, q.get('token') || '')
     this.ctx.waitUntil(done)
     return new Response(readable, {
       headers: {
@@ -376,17 +419,27 @@ export class TeleCore {
     return write.then((v) => { done(true); return v }, (e) => { done(false); throw e })
   }
 
-  async pump(chat, msg, info, start, last, writer, stream, token) {
+  // Sends bytes start..last (this segment) in order. `end` is the last byte the player asked for:
+  // near the end of the segment the next segment's first parts are started too, so the front
+  // Worker's next request finds them ready.
+  async pump(chat, msg, info, start, last, end, writer, stream, token) {
     stream.active++
     this.health.enter()
+    // The parts this request wants: all of them while it plays; after its segment ended with more
+    // to come, the next segment's for CARRY_MS; none once the player has gone.
+    const state = { gone: false, doneAt: 0 }
+    const want = () => !state.gone && (!state.doneAt || Date.now() - state.doneAt < CARRY_MS)
     const queue = []
     let next = start - (start % PART)
+    const carryTo = Math.min(end, last + PREFETCH * PART)
+    let carried = 0
     const fill = () => {
-      while (queue.length < PREFETCH && next <= last) {
+      while (queue.length + carried < PREFETCH && next <= carryTo) {
         const off = next
-        const p = this.part(chat, msg, info, off)
+        const p = this.part(chat, msg, info, off, want)
         p.catch(() => {})
-        queue.push({ off, p })
+        if (off <= last) queue.push({ off, p })
+        else carried++ // the next segment's: kept in this.parts until it asks
         next += PART
       }
     }
@@ -403,7 +456,9 @@ export class TeleCore {
         const from = pos - off
         const to = Math.min(data.length, last - off + 1)
         if (to <= from) throw new Error('Telegram returned less data than the file size')
-        const piece = data.subarray(from, to)
+        // a copy: the part stays in this.parts for other streams, and a stream may take over
+        // (detach) the memory of what is written to it
+        const piece = data.slice(from, to)
         const t1 = Date.now()
         try {
           await this.waitForPlayer(writer.write(piece), stream)
@@ -423,8 +478,15 @@ export class TeleCore {
         this.usage[token] = (this.usage[token] || 0) + n
         this.scheduleReport()
       }
-      if (!clientGone) await writer.close()
+      if (clientGone) {
+        state.gone = true // its queued parts are dropped unless another stream wants them
+      } else {
+        if (last < end) state.doneAt = Date.now()
+        else state.gone = true
+        await writer.close()
+      }
     } catch (e) {
+      state.gone = true
       const m = String(e && e.message ? e.message : e)
       this.lastError = m.slice(0, 300)
       console.log('[core] stream error: ' + m)
@@ -515,40 +577,65 @@ export class TeleCore {
     }, REPORT_EVERY_MS)
   }
 
+  // Usage, play starts and live streams for the app. Each report is one of Cloudflare's outside
+  // requests (outbound.js), so it goes out only when there is something new (or, for the app's
+  // list of live streams, every REPORT_IDLE_MS), and it waits while few are left: a playing
+  // stream may need one for a new Telegram connection. Counts wait with it; nothing is lost.
   async report() {
     await this.flushStats().catch((e) => console.log('[core] stats not saved: ' + e.message))
     await this.saveHealth().catch((e) => console.log('[core] health not saved: ' + e.message))
     const now = Date.now()
     for (const [k, s] of this.streams) if (s.active === 0 && now - s.last > STREAM_IDLE_MS) this.streams.delete(k)
-    const usage = this.usage
-    const starts = this.starts
-    this.usage = {}
-    this.starts = []
-    const streams = [...this.streams.values()].map((s) => ({
-      id: s.id, token: s.token, msg: s.msg, chat: s.chat, file: s.file, name: s.name, ip: s.ip, bytes: s.bytes, since: s.since, last: s.last,
-    }))
-    const body = JSON.stringify({
-      usage: Object.fromEntries(Object.entries(usage).filter(([t, n]) => t && n > 0)),
-      starts, member: memberName(this.tenant || MAIN, this.ctx.id), client_index: null, dc: this.tg.home ? this.tg.home.dc : null, streams,
-    })
-    const path = '/api/cf/usage'
+    const pending = () => this.streams.size || Object.keys(this.usage).length || this.starts.length
     try {
-      const secret = this.secret()
-      if (!secret) throw new Error(`${secretKey(this.tenant || MAIN)} is no longer set`)
-      const app = appUrl(this.env)
-      if (!app) throw new Error('APP_URL is not set')
-      const res = await fetch(app + path, {
-        method: 'POST', body,
-        headers: { 'content-type': 'application/json', ...(await signRequest(secret, 'POST', path, body)) },
+      const live = [...this.streams.values()].map((s) => s.id).join(',')
+      const news = Object.values(this.usage).some((n) => n > 0) || this.starts.length || live !== this.reportedStreams
+      if (!news && now - this.reportedAt < REPORT_IDLE_MS) return
+      if (!this.outbound.canSpare()) {
+        this.health.reportHeld()
+        if (!this.heldLogged) {
+          this.heldLogged = true
+          console.log(`[core] usage report waits: ${this.outbound.left()} of Cloudflare's ${this.outbound.limit} outside requests ` +
+            'left until the next request reaches this object, kept for Telegram connections')
+        }
+        return
+      }
+      const usage = this.usage
+      const starts = this.starts
+      this.usage = {}
+      this.starts = []
+      const streams = [...this.streams.values()].map((s) => ({
+        id: s.id, token: s.token, msg: s.msg, chat: s.chat, file: s.file, name: s.name, ip: s.ip, bytes: s.bytes, since: s.since, last: s.last,
+      }))
+      const body = JSON.stringify({
+        usage: Object.fromEntries(Object.entries(usage).filter(([t, n]) => t && n > 0)),
+        starts, member: memberName(this.tenant || MAIN, this.ctx.id), client_index: null, dc: this.tg.home ? this.tg.home.dc : null, streams,
       })
-      if (!res.ok) throw new Error('HTTP ' + res.status)
-    } catch (e) {
-      // keep the counts for the next report so the app's quotas stay right
-      for (const [t, n] of Object.entries(usage)) this.usage[t] = (this.usage[t] || 0) + n
-      if (this.starts.length < 200) this.starts.push(...starts)
-      throw e
+      const path = '/api/cf/usage'
+      try {
+        const secret = this.secret()
+        if (!secret) throw new Error(`${secretKey(this.tenant || MAIN)} is no longer set`)
+        const app = appUrl(this.env)
+        if (!app) throw new Error('APP_URL is not set')
+        this.spend()
+        const res = await fetch(app + path, {
+          method: 'POST', body,
+          headers: { 'content-type': 'application/json', ...(await signRequest(secret, 'POST', path, body)) },
+        })
+        // nothing to read in the answer: let its connection go (Telegram's need the room)
+        if (res.body) res.body.cancel().catch(() => {})
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        this.reportedAt = now
+        this.reportedStreams = live
+      } catch (e) {
+        this.health.reportFailed()
+        // keep the counts for the next report so the app's quotas stay right
+        for (const [t, n] of Object.entries(usage)) this.usage[t] = (this.usage[t] || 0) + n
+        if (this.starts.length < 200) this.starts.push(...starts)
+        throw e
+      }
     } finally {
-      if (this.streams.size || Object.keys(this.usage).length) this.scheduleReport()
+      if (pending()) this.scheduleReport()
     }
   }
 }

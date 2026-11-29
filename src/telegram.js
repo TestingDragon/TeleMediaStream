@@ -17,6 +17,11 @@ const IDLE_CLOSE_MS = 30000
 // A 1 MB part normally arrives in about a second; one that takes this long is asked for again
 const PART_TIMEOUT_MS = 15000
 const FIRST_DC = 2
+// FLOOD_WAITs up to this long are sat out; a longer one ends the request (and its stream)
+const FLOOD_SIT_OUT_S = 15
+// ...and one request sits out at most this much in all (the stream's own stall limit, 25 s,
+// usually ends it first)
+const FLOOD_MAX_TOTAL_S = 30
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -48,6 +53,22 @@ export class TelegramClient {
     this.locks = new Map()
     this.loaded = null
     this.reaper = null
+    this.floodUntil = new Map() // dc -> time Telegram asked this bot to wait until
+  }
+
+  // FLOOD_WAIT is Telegram telling this bot to slow down on that data centre. Until the time is up,
+  // every request to it waits here instead of asking anyway and earning a FLOOD_WAIT of its own.
+  async _waitFlood(dc) {
+    for (;;) {
+      const ms = (this.floodUntil.get(dc) || 0) - Date.now()
+      if (ms <= 0) return
+      await sleep(ms)
+    }
+  }
+
+  _flooded(dc, seconds) {
+    const until = Date.now() + seconds * 1000 + 300
+    if (until > (this.floodUntil.get(dc) || 0)) this.floodUntil.set(dc, until)
   }
 
   _once(key, fn) {
@@ -273,8 +294,10 @@ export class TelegramClient {
   // ---------- requests with recovery ----------
   async call(dc, body, { authorize = true, timeoutMs } = {}) {
     let lastErr
+    let floodWaited = 0 // seconds of FLOOD_WAIT sat out for this request
     for (let attempt = 0; attempt < 4; attempt++) {
       if (authorize) await this.ensureAuthorized(dc)
+      await this._waitFlood(dc)
       const s = await this._session(dc)
       try {
         return await s.invoke(body, timeoutMs ? { timeoutMs } : undefined)
@@ -291,11 +314,19 @@ export class TelegramClient {
           }
           if (e.text === 'AUTH_KEY_DUPLICATED') { await this._dropKey(dc); continue }
           if (e.code === 420) {
-            // FLOOD_WAIT_X: Telegram wants the bot to slow down. Short waits are sat out here;
-            // longer ones end this request (and the stream: the player asks again).
-            const waitOut = e.value !== null && e.value <= 15
+            // FLOOD_WAIT_X: Telegram wants the bot to slow down. Short waits are sat out (every
+            // request to this DC waits with this one, see _waitFlood); longer ones end this
+            // request (and the stream: the player asks again). A wait Telegram asked for is not a
+            // failed try: in 2.3.0 four in a row, at a busy moment, ended the stream.
+            const waitOut = e.value !== null && e.value <= FLOOD_SIT_OUT_S && floodWaited + e.value <= FLOOD_MAX_TOTAL_S
             try { if (this.o.onFlood) this.o.onFlood({ seconds: e.value, waited: waitOut, dc, text: e.text }) } catch {}
-            if (waitOut) { await sleep(e.value * 1000 + 300); continue }
+            if (waitOut) {
+              const secs = Math.max(1, e.value) // FLOOD_WAIT_0 still counts, so this can't loop
+              floodWaited += secs
+              this._flooded(dc, secs)
+              attempt--
+              continue
+            }
           }
           if (e.code === 500 || e.code === -500 || e.code === -503) { await sleep(800); continue }
           throw e

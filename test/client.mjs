@@ -81,6 +81,38 @@ try {
   tgf.closeAll()
   ok('Telegram slow-downs are reported: a 1 s FLOOD_WAIT is sat out, a 40 s one ends that request')
 
+  // 3c. Four short FLOOD_WAITs in a row no longer end a part (2.3.0 counted each as a failed try,
+  // and at a busy moment that ended the stream); a request made while the bot has to wait waits
+  // with it instead of asking anyway and earning a FLOOD_WAIT of its own.
+  {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+    const floods2 = []
+    const tgg = new TelegramClient({
+      connect, storage, dcAddrs, rsaKeys, getAppConfig: async () => appCfg, log: (m) => logs.push(m), onFlood: (f) => floods2.push(f),
+    })
+    world.flood = { count: 4, seconds: 1 }
+    const t = Date.now()
+    const p2 = await tgg.part(info12, 2 * PART, () => tgg.fileInfo(chat, 12))
+    const took = Date.now() - t
+    assert(B.equal(p2, fileBytes(12, 2 * PART, 3 * PART)) && floods2.length === 4 && floods2.every((f) => f.waited) && took >= 4000,
+      `four 1 s waits sat out, then the part (${took} ms, ${floods2.length} waits)`)
+
+    world.flood = { count: 1, seconds: 2 }
+    const pa = tgg.part(info12, 3 * PART, () => tgg.fileInfo(chat, 12))
+    await sleep(400) // by now Telegram has told the bot to wait 2 s
+    const calls = world.getFileCalls
+    const tb = Date.now()
+    const pb = await tgg.part(info12, 4 * PART, () => tgg.fileInfo(chat, 12))
+    const waitedB = Date.now() - tb
+    const pa2 = await pa
+    assert(B.equal(pb, fileBytes(12, 4 * PART, 5 * PART)) && B.equal(pa2, fileBytes(12, 3 * PART, 4 * PART)), 'both parts exact')
+    assert(waitedB >= 1500, 'a request made during the wait waited for it too: ' + waitedB + ' ms')
+    assert(floods2.length === 5 && world.getFileCalls - calls === 2, `and earned no FLOOD_WAIT of its own (${floods2.length} waits, ${world.getFileCalls - calls} calls)`)
+    world.flood = null
+    tgg.closeAll()
+    ok(`FLOOD_WAITs: four 1 s waits in a row are sat out (${took} ms) instead of ending the part; a request made during a wait waits with it (${waitedB} ms) and asks once`)
+  }
+
   // 3c. A connection dies without telling anyone (no answer, no close): with requests waiting and
   // nothing received for silentMs it is closed, and the part is asked again on a new connection.
   // While Telegram answers no download at all, a part fails after 4 tries instead of hanging.
